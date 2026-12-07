@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Catching malicious package releases without drowning in false positives - Demetris Tsadiotis</title>
+  <meta name="description" content="Asking an LLM whether a package diff is malicious produces confident false positives. A tiered pipeline of deterministic gates, static evidence and a severity policy works better.">
+  <meta name="author" content="Demetris Tsadiotis">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Catching malicious package releases without drowning in false positives">
+  <meta property="og:description" content="Asking an LLM whether a package diff is malicious produces confident false positives. A tiered pipeline of deterministic gates, static evidence and a severity policy works better.">
+  <link rel="shortcut icon" href="../assets/images/logo.png" type="image/x-icon">
+  <link rel="stylesheet" href="../assets/css/style.css">
+  <link rel="stylesheet" href="./post.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600&display=swap" rel="stylesheet">
+</head>
+
+<body>
+
+  <div class="post-wrap">
+
+    <a class="post-back" href="../index.html#blog">&larr; Back to all articles</a>
+
+    <article class="post">
+
+      <div class="post-meta">
+        <span>Supply Chain</span>
+        <span class="dot"></span>
+        <time datetime="2026-12-07">Dec 7, 2026</time>
+        <span class="dot"></span>
+        <span>8 min read</span>
+      </div>
+
+      <h1>Catching malicious package releases without drowning in false positives</h1>
+
+      <div class="post-body">
+<p>I run a monitor at work that watches new releases on PyPI, npm and crates.io and tries to spot a compromised package soon after it is published. It started from Elastic's open-source <a href="https://github.com/elastic/supply-chain-monitor" target="_blank" rel="noopener">supply-chain-monitor</a> (MIT), which polls the top PyPI and npm packages, diffs each new release against the previous one, asks an LLM for a verdict and posts to Slack. I added more ecosystems, regex heuristics, a second model to confirm malicious verdicts, and registry lookups for changed dependencies. This post is about the part that went wrong, and the redesign that came out of it.</p>
+
+<h2>The failure: two models, one confident wrong answer</h2>
+
+<p>In October 2026 <a href="https://pypi.org/project/nb-clean/5.0.0/" target="_blank" rel="noopener">nb-clean 5.0.0</a> was published. The maintainer had ported the tool from Python to Rust. The release was five platform wheels, each carrying one native executable, every one of them with a <a href="https://peps.python.org/pep-0740/" target="_blank" rel="noopener">PEP 740</a> attestation tying it to the project's own repository and release workflow, and release notes on GitHub saying it was a port.</p>
+
+<p>My monitor flagged it as malicious. The confirmation model agreed. The alert said "confirmed malicious by both".</p>
+
+<p>Looking at what the models were given explains it. The monitor picked one wheel out of five, diffed it against the previous pure-Python release, and handed over what was in effect a file listing: all the Python source gone, one opaque binary added. If you ask "is this malicious?" about that page, "yes" is a reasonable answer. Everything that made the release obviously fine (the other four wheels, the attestations, the tag, the release notes) was never fetched.</p>
+
+<p>That is the general problem. A rewrite, a new build backend, native binaries appearing across platform wheels: structural changes look suspicious by definition. And a second model does not help when it reads the same poor input. Two votes on the same page measure the page.</p>
+
+<p>It was not the first time. Between May and October, 18 of the 29 alerts the monitor raised were false positives of one other class: a package swapped a dependency for one the models did not recognise, and they treated "I have not heard of this" as evidence. The usual trigger was <code>httpx2</code>, a legitimate successor package that was simply newer than the models' training data. The prompt already said that an unfamiliar dependency is not malicious on its own. It fired anyway. Instructions were not enough; the model needed facts, so the fix was to look both packages up in the registry and put the results in the prompt.</p>
+
+<p>Both episodes gave the same lesson: most of the questions I was asking a model have checkable answers, and I should check them before asking.</p>
+
+<h2>The tiered pipeline</h2>
+
+<div class="post-table"><table>
+<thead>
+<tr><th>Tier</th><th>Runs on</th><th>What it does</th><th>Can it page?</th></tr>
+</thead>
+<tbody>
+<tr><td>0. Ingest</td><td>Every release</td><td>Stores metadata, publisher identity and the full file listing of every artifact; keeps history</td><td>No</td></tr>
+<tr><td>1. Deterministic gates</td><td>Every release</td><td>Provenance, publisher continuity, repo cross-check, artifact-set correlation, external feeds</td><td>Only by adopting a feed</td></tr>
+<tr><td>2. Static extraction</td><td>Releases that did not clear tier 1</td><td>Reads every file, deobfuscates, emits named indicators with locations</td><td>No</td></tr>
+<tr><td>3. LLM</td><td>Releases with at least one indicator</td><td>One call over the full evidence bundle, strict output schema</td><td>No</td></tr>
+<tr><td>4. Severity policy</td><td>Every verdict</td><td>Decides page, daily digest or log</td><td>Yes</td></tr>
+</tbody>
+</table></div>
+
+<h3>Tier 0: remember releases</h3>
+
+<p>The original monitor kept poll cursors and nothing else. Every check that needs memory was impossible: has the publisher changed, is this maintainer new, did a binary appear in one wheel or in all of them. Tier 0 records every artifact of every release (name, size, hash, platform tags, file listing read from the archive index without extracting anything) plus who published it, in a local SQLite file. First-ever releases are recorded too, because they are the history the next check needs.</p>
+
+<h3>Tier 1: deterministic gates, no model</h3>
+
+<p>Each gate answers one checkable question and returns pass, flag, neutral or unknown.</p>
+
+<ul>
+<li><strong>External feeds.</strong> Is there already an <a href="https://osv.dev/" target="_blank" rel="noopener">OSV</a> malicious-package advisory (the <code>MAL-</code> ids, fed by the <a href="https://github.com/ossf/malicious-packages" target="_blank" rel="noopener">OpenSSF malicious-packages</a> data) for this exact version, or has the registry pulled it? If so, adopt that verdict and stop. Filter on the <code>MAL-</code> prefix: ordinary CVE advisories are not malware.</li>
+<li><strong>Provenance.</strong> Is every artifact attested, and by which repository and workflow? PyPI exposes this through its <a href="https://docs.pypi.org/api/integrity/" target="_blank" rel="noopener">Integrity API</a>, npm through <a href="https://docs.npmjs.com/generating-provenance-statements" target="_blank" rel="noopener">provenance attestations</a>.</li>
+<li><strong>Publisher continuity.</strong> Same publishing identity as the last three releases, maintainer set unchanged.</li>
+<li><strong>Repo cross-check.</strong> The tag exists in the linked repository, its commit is on the default branch and matches the attested commit, and a release was published.</li>
+<li><strong>Artifact-set correlation.</strong> A native binary in <em>all</em> platform wheels of an attested release is a port. A binary in <em>some</em> of them is a flag.</li>
+<li><strong>Structural changes.</strong> Native ports, universal-to-platform wheels and build-backend changes are scored neutral, not suspicious.</li>
+</ul>
+
+<p>All pass or neutral: benign, logged, no model call. A known advisory: malicious, with the advisory id as the evidence. Anything flagged or unknown goes to tier 2.</p>
+
+<p>Two details matter. First, absence is not a signal. Many legitimate packages have no attestation, and a failed lookup or a package with no stored history is <em>unknown</em>: it never passes and never fails, it just earns a closer look. A registry outage must not be able to create an alert. Second, the gates cannot call anything malicious on their own. They only say "fine" or "look closer".</p>
+
+<p>Replayed with its pure-Python predecessor as history, the nb-clean release clears tier 1 with zero model calls.</p>
+
+<h3>Tier 2: static extraction with named indicators</h3>
+
+<p>For releases that did not clear the gates, every artifact is downloaded and every file read in full, straight from the archive, with nothing executed or imported. The output is a list of named indicators: install hooks, network or subprocess use at import time, <code>exec</code> over decoded bytes, credential-store access, cloud metadata endpoints, exfiltration sinks, files in the artifact that are not in the tagged commit. Each comes with a path, a line and an excerpt. Deobfuscation (base64, hex, zlib, char-code arrays, reversed strings) is applied in layers and every layer is rescanned, so a hit inside a compressed blob is reported with how it was reached.</p>
+
+<p>No indicators means benign, with a note for the daily digest if the change was structural. This tier costs CPU, not API calls.</p>
+
+<h3>Tier 3: the model, with evidence</h3>
+
+<p>The model runs only when there is at least one concrete indicator, and it never sees a bare diff. It gets a bundle: release facts and gate results, indicators with locations and decoded payloads, dependency lookups, and the diff last. The question changed too:</p>
+
+<blockquote><p>Can you confirm this release is benign? If not, name the specific indicator and the mechanism.</p></blockquote>
+
+<p>The answer must fit a fixed schema: verdict, indicator, mechanism, confidence. A "malicious" verdict without an indicator and a location is rejected and becomes "needs review". So does anything unparseable. It is one call, not a vote; a second model is consulted only on "needs review", and only when there is a decoded payload to show it.</p>
+
+<h3>Tier 4: severity is a policy, not a model output</h3>
+
+<ul>
+<li><strong>Page a human:</strong> a concrete indicator <em>and</em> a provenance or continuity failure: no attestation, an artifact that does not match the repository, or a changed publisher.</li>
+<li><strong>Daily digest:</strong> an indicator with clean provenance, or anything the model could not confirm as benign.</li>
+<li><strong>Log only:</strong> everything else.</li>
+</ul>
+
+<p>The reasoning: an attested, repo-consistent, same-publisher release with something odd in it is a maintainer committing code to their own repository in the open. That is either a benign pattern or a compromised account, and both deserve a human within a day. What deserves a page is code that reached the artifact without going through the repository. Uncertainty escalates to review; it never becomes an alert.</p>
+
+<h2>Operating rules</h2>
+
+<h3>Never lower a threshold to improve recall</h3>
+
+<p>When a release classified benign turns out to be malicious, the fix is a new deterministic check, not a looser one. Loosening is how you get back to an alert channel nobody reads.</p>
+
+<h3>Regression fixtures that every change must pass</h3>
+
+<p>I keep captured records of real releases: several that the old pipeline wrongly alerted on, including nb-clean 5.0.0, and known-malicious ones such as node-ipc 12.0.1 from the <a href="https://securitylabs.datadoghq.com/articles/node-ipc-npm-malware-analysis/" target="_blank" rel="noopener">May 2026 compromise</a> (<a href="https://osv.dev/vulnerability/MAL-2026-3744" target="_blank" rel="noopener">MAL-2026-3744</a>). Each fixture stores the file listings, prior releases and recorded API responses, so the suite replays offline. Any rule or prompt change has to keep the benign ones benign and the malicious ones paging.</p>
+
+<p>The suite paid for itself on its first run. A "reads a secret-named environment variable" rule fired 30 times on one AI tool that reads its own API key, which every SDK does; I removed the rule. A localhost URL counted as a raw-IP exfiltration sink. And my first native-file detector keyed on extensions, so it saw a binary in one nb-clean wheel out of five, since only the Windows one ends in <code>.exe</code>. Left alone, that would have turned a port into a "single-wheel injection" and recreated the original false positive.</p>
+
+<h3>Record triage outcomes and report precision per tier</h3>
+
+<p>During the dependency false positives, someone posted the correct explanation in the alert channel a day after the first bad alert. The same alert kept firing for months, because nothing consumed that reply. In the new pipeline every verdict is stored with its tier, indicators and gate results, a human records true or false positive against it, and a weekly report gives precision per tier and the share of releases cleared without a model call. Every benign that turns out wrong is listed by name, as a missing check.</p>
+
+<h3>A fix merged is not a fix deployed</h3>
+
+<p>The dependency fix sat on the main branch for nine days while production ran the old code, because deploys to that host were manual. Five more false positives fired from a bug that was already fixed. When a problem recurs after a fix, my first question is now "is the host actually running it?"</p>
+
+<h2>Where this stands</h2>
+
+<p>To be straight about maturity: the tiered pipeline is written and tested against the fixtures and live registry data, but it has far less production mileage than the old one, and tier 3's new prompt was first exercised with scripted answers rather than live model calls. I do not have precision numbers for the new tiers yet, so I am not quoting any. There are also gaps I know about: Go modules and GitHub Actions have no ingest adapter, and a sandboxed dynamic stage is specified but switched off, because running untrusted code needs its own threat model.</p>
+
+<p>What I am confident of is the direction. Check the facts a registry will give you for free, extract evidence before asking for judgement, make the model point at a line, and let a written policy decide who gets woken up.</p>
+      </div>
+
+      <p class="post-footer">Written by Demetris Tsadiotis. The views here are my own and do not represent any employer.</p>
+
+    </article>
+
+    <a class="post-back" href="../index.html#blog">&larr; Back to all articles</a>
+
+  </div>
+
+</body>
+
+</html>

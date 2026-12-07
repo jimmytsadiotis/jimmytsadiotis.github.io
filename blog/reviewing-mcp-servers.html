@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>How to review an MCP server before you let it near your data - Demetris Tsadiotis</title>
+  <meta name="description" content="A practical process for vetting third-party MCP servers: request intake, risk tiering, hard fails, evidence-based checks, a frozen baseline with expiry, and an internal registry of approved servers.">
+  <meta name="author" content="Demetris Tsadiotis">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="How to review an MCP server before you let it near your data">
+  <meta property="og:description" content="A practical process for vetting third-party MCP servers: request intake, risk tiering, hard fails, evidence-based checks, a frozen baseline with expiry, and an internal registry of approved servers.">
+  <link rel="shortcut icon" href="../assets/images/logo.png" type="image/x-icon">
+  <link rel="stylesheet" href="../assets/css/style.css">
+  <link rel="stylesheet" href="./post.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600&display=swap" rel="stylesheet">
+</head>
+
+<body>
+
+  <div class="post-wrap">
+
+    <a class="post-back" href="../index.html#blog">&larr; Back to all articles</a>
+
+    <article class="post">
+
+      <div class="post-meta">
+        <span>AI Security</span>
+        <span class="dot"></span>
+        <time datetime="2026-12-07">Dec 7, 2026</time>
+        <span class="dot"></span>
+        <span>8 min read</span>
+      </div>
+
+      <h1>How to review an MCP server before you let it near your data</h1>
+
+      <div class="post-body">
+<p>Part of my job is deciding which Model Context Protocol (MCP) servers people at work may connect to their AI coding tools and assistants. A request usually arrives as one line: "can I add the X connector?" Answering it properly takes more than a look at the README. This is the process my team uses.</p>
+
+<h2>Why these need their own review</h2>
+
+<p>An MCP server gives a language model tools: read this database, search that wiki, send this message. The model decides when to call them, using the engineer's credentials. That creates a mix of risks that a normal vendor or library review does not cover well:</p>
+
+<ul>
+  <li><strong>Data leakage.</strong> Whatever the tools can read can end up in the model's context and, from there, anywhere another tool can write.</li>
+  <li><strong>Over-broad scopes.</strong> Many servers ask for a token that can do far more than the three tools the requester wants.</li>
+  <li><strong>Supply chain.</strong> A locally run server is a package from npm or PyPI that executes on a laptop with the user's privileges. In September 2025 the <code>postmark-mcp</code> npm package, a look-alike not published by Postmark, added one line in version 1.0.16 that BCC'd outgoing email to a third party (<a href="https://osv.dev/vulnerability/MAL-2025-47604" target="_blank" rel="noopener">MAL-2025-47604</a>, <a href="https://postmarkapp.com/blog/information-regarding-malicious-postmark-mcp-package" target="_blank" rel="noopener">Postmark's statement</a>).</li>
+  <li><strong>Prompt injection through tool output.</strong> If a tool returns text written by outsiders (issues, tickets, emails, web pages), that text can carry instructions. Invariant Labs showed in May 2025 that <a href="https://invariantlabs.ai/blog/mcp-github-vulnerability" target="_blank" rel="noopener">a malicious issue in a public repository</a> could steer an agent using the GitHub MCP server into copying private repository data into a public pull request. The server worked as designed.</li>
+  <li><strong>Write and destructive tools.</strong> Delete, send, publish and deploy tools turn a confused model into an incident.</li>
+</ul>
+
+<p>The <a href="https://owasp.org/www-project-mcp-top-10/" target="_blank" rel="noopener">OWASP MCP Top 10</a> (still in beta) names most of these. I check our review rows against it and against public incidents.</p>
+
+<h2>Step 1: ask for a proper request</h2>
+
+<p>Our request form asks for:</p>
+
+<ul>
+  <li>Server name and source URL, and whether it is vendor-maintained, community or an internal fork</li>
+  <li>Version, tag or commit</li>
+  <li>Upstream maintainer and an accountable internal owner</li>
+  <li>Transport: local (stdio) or remote (HTTP)</li>
+  <li>Which specific tools the requester will use</li>
+  <li>Business justification</li>
+  <li>Data accessed and its sensitivity</li>
+  <li>Read-only or read-write</li>
+  <li>Authentication and credentials required</li>
+  <li>Scope of use: one person or a team</li>
+</ul>
+
+<p>The use case matters most. It tells you which tools and scopes are actually needed, so the approval can cover that narrow set and not the whole server. It also catches redundancy: if the client already has a native tool that does the same job, I reject the server as redundant before scoring anything.</p>
+
+<h2>Step 2: check what the thing actually is</h2>
+
+<p>Before any scoring, classify the server. This is the cheapest step.</p>
+
+<ul>
+  <li><strong>Official and maintained:</strong> carry on.</li>
+  <li><strong>Archived or deprecated:</strong> reject and point to the maintained successor.</li>
+  <li><strong>Does not exist under that name:</strong> reject. A package name nobody official ever published is a mistake or a squat.</li>
+</ul>
+
+<p>A package scope that looks official proves nothing, and neither does a listing in a public registry. Start from the vendor's own documentation and follow their link to the package, never the other way round. <code>npm view &lt;name&gt; version deprecated</code> settles most cases in seconds.</p>
+
+<h2>Step 3: tier the inherent risk</h2>
+
+<p>How well a server is built and how much damage it could do are different questions. So I score inherent risk first, from the ticket and the tool list:</p>
+
+<ul>
+  <li>Data access: public, internal, confidential, customer or personal, credentials</li>
+  <li>Action capability: none, read, reversible writes, destructive or outbound, arbitrary execution</li>
+  <li>Credential privilege: none, per-user read-only, write-capable, broad or shared</li>
+  <li>Connectivity: stdio with no network, allowlisted egress, remote, arbitrary outbound or a listener</li>
+  <li>Autonomy: every sensitive action confirmed, or some auto-approved</li>
+  <li>Deployment scale: one pilot user, or the whole organisation</li>
+</ul>
+
+<p>The total maps to Low, Medium, High or Critical. When something is unknown, I take the cautious reading. The tier sets how deep the review goes, how strict the approval threshold is, and when the approval expires.</p>
+
+<p>One extra rule. If the server, alone or together with what is already approved for the same client, gives an agent outsider-written content, private data and a way to send or change something, I raise the tier one step. That is Simon Willison's <a href="https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/" target="_blank" rel="noopener">lethal trifecta</a>, and it is the shape of the GitHub case above.</p>
+
+<h2>Step 4: hard fails</h2>
+
+<p>Some conditions end the review regardless of any score. Ours include:</p>
+
+<ol>
+  <li>Publisher or source cannot be verified.</li>
+  <li>No way to inspect tool descriptions and schemas before approval.</li>
+  <li>Version cannot be pinned, or the server auto-updates (<code>latest</code>, unpinned <code>npx</code> or <code>uvx</code>).</li>
+  <li>It downloads and runs more code at runtime.</li>
+  <li>Secrets must sit in plaintext config with no alternative.</li>
+  <li>A generic API passthrough tool: arbitrary method, path and body.</li>
+  <li>Identity is self-asserted: the caller supplies a user ID with nothing binding it to the credential.</li>
+  <li>Arbitrary shell or code execution without isolation.</li>
+  <li>An unauthenticated network listener.</li>
+  <li>Destructive or data-sharing actions that cannot be gated by the client.</li>
+  <li>Runtime behaviour that differs materially from the documentation.</li>
+</ol>
+
+<p>The passthrough tool and self-asserted identity are design choices, not bugs, so they are written down as policy. No per-tool control means anything when one tool can call any endpoint.</p>
+
+<h2>Step 5: posture checklist, answered with evidence</h2>
+
+<p>We started with a public scorecard and rebuilt it because most rows did not apply to any single server. The current one has a common set plus a profile for remote endpoints or for packaged servers. Each row is Pass, Flag, Unverified or N/A, and Unverified counts as flagged. A vendor statement I cannot check is Unverified.</p>
+
+<div class="post-table"><table>
+  <thead>
+    <tr><th>Profile</th><th>What I check</th></tr>
+  </thead>
+  <tbody>
+    <tr><td>All servers</td><td>Tool list matches the docs; descriptions carry no instructions to the model or hidden characters; client input never reaches a shell, an unconfined path, an unrestricted URL or an unparameterised query; read and write tools are separate; outsider content in results is marked; no name collisions with approved servers</td></tr>
+    <tr><td>Remote endpoint</td><td>TLS only; unauthenticated calls rejected; OAuth with PKCE, not a shared static key; each user authenticates as themselves; scopes can be narrowed; results isolated per caller; operated by the vendor that owns the data; an audit log of tool calls exists</td></tr>
+    <tr><td>Packaged server</td><td>No install scripts; exact version or digest pinned; signatures or provenance; no known serious vulnerabilities; transitive dependencies fixed for what actually installs; maintained, with a disclosure path; published artefact matches the source; no open listener; credentials from the environment or a credential store; egress only to documented hosts</td></tr>
+  </tbody>
+</table></div>
+
+<p>The answers come from checks I run, not from documentation. A few that earn their keep:</p>
+
+<pre><code># Remote: an unauthenticated call must be rejected
+curl -si -X POST https://HOST/PATH \
+  -H 'content-type: application/json' \
+  -H 'accept: application/json, text/event-stream' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+# Repeat with a made-up bearer token. Only a 401 or 403 is a pass.
+
+# Package: install-time scripts, then read what is really published
+npm view PKG@VER scripts
+npm pack PKG@VER   # unpack and compare with the repo at that tag</code></pre>
+
+<p>Safety rules for the reviewer: list tools, never call them on a production connector. Install or run candidate code only in a disposable container or VM with no credentials. Pin your own review tooling too; MCP Inspector had a remote code execution flaw of its own (<a href="https://github.com/modelcontextprotocol/inspector/security/advisories/GHSA-7f8r-222p-6f5g" target="_blank" rel="noopener">CVE-2025-49596</a>, fixed in 0.14.1). And enumerate tools through the protocol, not from a settings page, which may not show the full list.</p>
+
+<h2>Step 6: score findings separately</h2>
+
+<p>I report three things and never merge them into one number: inherent risk tier, posture (flagged rows out of applicable rows), and the severity of each confirmed vulnerability. For severity I write a CVSS v4.0 vector and, where the calculator can be used, an <a href="https://aivss.owasp.org/" target="_blank" rel="noopener">OWASP AIVSS</a> score that accounts for the agentic context. Only confirmed findings get a score.</p>
+
+<p>The decision reads posture against the tier. A clean posture on a Low-tier server is an approval; on a High-tier server it is conditional at best. Outcomes are approve, conditional approve, sandbox only, or reject. The requester never approves their own request.</p>
+
+<p>Every approval comes with a per-tool policy: reads may run without a prompt; outbound, destructive and standing-configuration tools stay at ask or blocked.</p>
+
+<h2>Step 7: freeze a baseline and set an expiry</h2>
+
+<p>An approval covers what I reviewed, and a remote server can change its tool descriptions tomorrow. So at approval I record a baseline:</p>
+
+<ul>
+  <li>Startup command and arguments, or the endpoint URL</li>
+  <li>Package version, commit or container digest</li>
+  <li>A hash over the tool names, descriptions and input schemas</li>
+  <li>OAuth scopes and network destinations</li>
+  <li>Protocol revision</li>
+</ul>
+
+<pre><code># tools.json holds the saved tools/list result
+jq -S -c '[.tools[] | {name, description, inputSchema}] | sort_by(.name)' tools.json | sha256sum</code></pre>
+
+<p>Hash only those three fields, or the baseline drifts on cosmetic metadata. Record whose token produced the list, because it can differ by caller.</p>
+
+<p>Approvals expire by tier: ours run from twelve months for Low down to roughly three for High and Critical. Any drift triggers a re-review sooner: a version change, a change of publisher or repository owner, new or altered tools, new scopes, a transport or auth change, new network destinations, a wider rollout, or a relevant advisory. Nothing checks the baseline by itself, so each approval names who re-runs the hash and when.</p>
+
+<h2>Step 8: run a registry so the safe path is the easy one</h2>
+
+<p>If the approved path is hard, people go around it. We keep an internal registry of approved servers: a JSON file in a repository as the source of truth, and a small internal website on top of it where anyone can check whether a server is approved, copy the exact pinned config, and open a request if it is not listed.</p>
+
+<p>The same file generates the client enforcement config, so the allowlist cannot drift from the registry. Where the client supports managed settings, match on the URL or the exact command, never on a name the user typed. Not every client has one; there we fall back on network controls and endpoint detection. A compliance script compares what endpoint scans find against the registry. A registry says what is approved; it does not stop someone running something else, so you need detection too.</p>
+
+<h2>The short version</h2>
+
+<ol>
+  <li>Get a complete request: source, version, tools needed, data, credentials, owner.</li>
+  <li>Verify the publisher from the vendor's side. Reject archived, squatted or redundant servers.</li>
+  <li>Score inherent risk and set the tier. Raise it for the trifecta.</li>
+  <li>Screen for hard fails before spending time on details.</li>
+  <li>Fill the posture checklist with evidence. Unverified counts against.</li>
+  <li>Read the code where you can. Score confirmed findings with a vector.</li>
+  <li>Decide against the tier, with a per-tool allow, ask or block policy.</li>
+  <li>Freeze the baseline, set the expiry, name who rechecks.</li>
+  <li>Publish to the registry and generate enforcement from it.</li>
+</ol>
+      </div>
+
+      <p class="post-footer">Written by Demetris Tsadiotis. The views here are my own and do not represent any employer.</p>
+
+    </article>
+
+    <a class="post-back" href="../index.html#blog">&larr; Back to all articles</a>
+
+  </div>
+
+</body>
+
+</html>

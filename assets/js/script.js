@@ -157,3 +157,11 @@ for (let i = 0; i < navigationLinks.length; i++) {
 
   });
 }
+
+// open the tab named in the URL hash (e.g. index.html#blog)
+const hashPage = window.location.hash.slice(1).toLowerCase();
+for (let i = 0; i < navigationLinks.length; i++) {
+  if (hashPage && navigationLinks[i].innerHTML.toLowerCase() === hashPage) {
+    navigationLinks[i].click();
+  }
+}
