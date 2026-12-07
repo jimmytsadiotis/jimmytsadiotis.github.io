@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Centralized License Compliance - Demetris Tsadiotis</title>
+  <meta name="description" content="How I run open-source license compliance for a whole GitHub organisation from one repository: a ruleset-injected FOSSA scan, a clear blocking policy, and checks that coverage is real.">
+  <meta name="author" content="Demetris Tsadiotis">
+  <meta property="og:type" content="article">
+  <meta property="og:title" content="Centralized License Compliance">
+  <meta property="og:description" content="How I run open-source license compliance for a whole GitHub organisation from one repository: a ruleset-injected FOSSA scan, a clear blocking policy, and checks that coverage is real.">
+  <link rel="shortcut icon" href="../assets/images/logo.png" type="image/x-icon">
+  <link rel="stylesheet" href="../assets/css/style.css">
+  <link rel="stylesheet" href="./post.css">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600&display=swap" rel="stylesheet">
+</head>
+
+<body>
+
+  <div class="post-wrap">
+
+    <a class="post-back" href="../index.html#blog">&larr; Back to all articles</a>
+
+    <article class="post">
+
+      <div class="post-meta">
+        <span>DevSecOps</span>
+        <span class="dot"></span>
+        <time datetime="2026-12-07">Dec 7, 2026</time>
+        <span class="dot"></span>
+        <span>8 min read</span>
+      </div>
+
+      <h1>Centralized License Compliance</h1>
+
+      <div class="post-body">
+<p>Open-source license compliance is one of those controls that everyone agrees with and nobody wants to set up. At work I run it for our whole GitHub organisation from a single repository, using FOSSA as the scanner and an organisation ruleset to put the scan in front of every pull request. This is how it is put together, what it blocks, and what I got wrong along the way.</p>
+
+<h2>Why per-repository opt-in fails</h2>
+<p>The obvious first design is a workflow file that each team copies into its own repository. It fails in three predictable ways:</p>
+<ul>
+<li><strong>Coverage gaps.</strong> Adoption follows enthusiasm, not risk.</li>
+<li><strong>Drift.</strong> Every copy is a fork. Fixing the scan means a pull request per repository, so most copies stay as they started.</li>
+<li><strong>New repositories.</strong> A repository created today has nothing until somebody remembers, and nobody does.</li>
+</ul>
+<p>And a workflow that lives in a repository can be edited or deleted by anyone with write access to it.</p>
+
+<h2>One workflow, injected by a ruleset</h2>
+<p>GitHub organisation rulesets have a rule called <a href="https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets" target="_blank" rel="noopener">Require workflows to pass before merging</a>. You point it at a workflow file in one repository, and GitHub runs that file on pull requests in every repository the ruleset targets. Nothing is committed to those repositories, so there is nothing to drift or delete.</p>
+<p>My setup is one central repository holding the scan workflow, and one ruleset that applies it to the default branch of the targeted repositories. A fix merged there takes effect everywhere on the next pull request. That is also the hazard: a merge is an organisation-wide deployment, so the central repository is protected and changes go through review.</p>
+<p>Two details from the documentation are worth knowing before you start. The workflow must be triggered by pull request events (and <code>merge_group</code> if any target uses a merge queue). And the central repository's visibility limits where the workflow can run: a workflow in an internal repository runs in internal and private repositories, not public ones. Public repositories need another route.</p>
+
+<pre><code>name: License scan
+on:
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+env:
+  FOSSA_CLI_VERSION: vX.Y.Z   # pinned; bump on purpose
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@&lt;full-commit-sha&gt;
+        with:
+          persist-credentials: false
+
+      - name: Install pinned FOSSA CLI
+        run: |
+          curl -sSfL "https://raw.githubusercontent.com/fossas/fossa-cli/${FOSSA_CLI_VERSION}/install-latest.sh" \
+            | bash -s -- -b "$RUNNER_TEMP/bin" "${FOSSA_CLI_VERSION}"
+          echo "$RUNNER_TEMP/bin" &gt;&gt; "$GITHUB_PATH"
+
+      - name: Analyze and check policy
+        env:
+          FOSSA_API_KEY: ${{ secrets.FOSSA_API_KEY }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          fossa analyze --branch "$HEAD_REF" --revision "$HEAD_SHA"
+          set +e
+          fossa test --revision "$HEAD_SHA" &gt; fossa_test.txt 2&gt;&amp;1
+          echo "TEST_EXIT=$?" &gt;&gt; "$GITHUB_ENV"
+</code></pre>
+
+<p>The real file is much longer, mostly because of the ecosystem handling described below.</p>
+
+<h2>Pull requests and the default branch</h2>
+<p><code>fossa analyze</code> discovers the projects in a checkout, builds their dependency graphs and uploads them. <a href="https://github.com/fossas/fossa-cli/blob/master/docs/references/subcommands/test.md" target="_blank" rel="noopener"><code>fossa test</code></a> does not scan anything: it asks the service whether the latest scan of that project raised license-policy or vulnerability issues. Both are needed, and they must agree on which revision they are talking about.</p>
+<p>The pull request scan is not enough on its own. Dormant repositories never open one, some changes land without one, and <a href="https://docs.github.com/en/code-security/dependabot/troubleshooting-dependabot/troubleshooting-dependabot-on-github-actions" target="_blank" rel="noopener">Dependabot-triggered runs do not receive ordinary Actions secrets</a>, so a scan that needs an API key cannot run there as written. I run a second, scheduled workflow from the central repository that walks the same repository list once a week, clones each default branch and analyzes it.</p>
+
+<h2>The license policy</h2>
+<p>The scanner only tells you which licenses are present. What to do about them is a policy decision, and in my experience it has to be set with legal counsel, because the answer depends on how each piece of software is used and distributed. I am not a lawyer and this is not legal advice. FOSSA policies let you approve, flag or deny licenses and license families, which maps onto a three-bucket structure. A generic illustration, using <a href="https://spdx.org/licenses/" target="_blank" rel="noopener">SPDX identifiers</a>:</p>
+
+<div class="post-table"><table>
+<thead>
+<tr><th>Bucket</th><th>Typical families (examples)</th><th>What happens</th></tr>
+</thead>
+<tbody>
+<tr><td>Allowed</td><td>Permissive: <code>MIT</code>, <code>BSD-3-Clause</code>, <code>Apache-2.0</code></td><td>No action beyond meeting notice and attribution terms</td></tr>
+<tr><td>Flagged</td><td>Weak or file-level copyleft: <code>MPL-2.0</code>, <code>LGPL-3.0-only</code>; anything unusual</td><td>Reviewed in context: how it is linked, modified and shipped</td></tr>
+<tr><td>Denied by default</td><td>Strong and network copyleft: <code>GPL-3.0-only</code>, <code>AGPL-3.0-only</code>; no license or unrecognised terms</td><td>Needs an explicit, recorded decision before use</td></tr>
+</tbody>
+</table></div>
+
+<p>The reason this cannot be one global list is distribution. Copyleft obligations are generally tied to conveying the software to others, and some licenses extend that to offering it over a network. The same dependency can be unremarkable in an internal tool and a real question in a shipped product. A workable policy needs to know what kind of project it is evaluating.</p>
+
+<h2>What blocks a merge and what only reports</h2>
+<p>Make this decision explicitly, or the tooling makes it for you. The rule in my setup: the check never fails for what it <em>finds</em>, only for failing to <em>look</em>.</p>
+<ul>
+<li><strong>Policy findings do not block the merge.</strong> They are posted as a single comment on the pull request, updated in place on each push, with the list of issues and the scan summary.</li>
+<li><strong>A scan that could not run does fail the check.</strong> A missing credential, an unfetchable submodule or a failed analysis means there is no compliance signal at all, and an absent scan must not read as a pass.</li>
+</ul>
+<p>A license finding usually needs a judgement the developer cannot make alone, and blocking every such pull request teaches people to hate the control before the policy is tuned. Blocking on denied licenses is a reasonable later step once the false-positive rate is known; <code>fossa test --diff</code>, which reports only issues new relative to another revision, can scope that to what a pull request introduces.</p>
+
+<h2>False positives and exceptions</h2>
+<p>License detection is not exact. Dual-licensed packages, wrong registry metadata, a license file picked up from a test fixture or a vendored directory all produce findings that are not real. General guidance, not a description of my own process:</p>
+<ul>
+<li>Every exception gets a named reviewer, a reason and a scope (this package, this version, this project), and is recorded where the next person will find it.</li>
+<li>Treat in-repository scanner configuration with care. A config file that excludes paths is also a way for a repository to shrink its own scan.</li>
+<li>Keep the escalation path short. In my setup the pull request comment carries a pre-filled link that opens a legal review ticket with the repository, pull request and findings already in it.</li>
+</ul>
+
+<h2>Keeping the targeting current</h2>
+<p>A ruleset that targets an explicit list of repositories is only as good as the list. I treat it as three questions, each with its own scheduled job in the central repository:</p>
+<ol>
+<li><strong>What is targeted?</strong> A job reconstructs the ruleset's membership and commits it to a file, so every change is in git history and the scheduled scan reads the same list. It refuses to commit if the list shrinks sharply or if any lookup failed, because a partial API response looks exactly like a mass removal.</li>
+<li><strong>What is new?</strong> A weekly job detects repositories created since the last run and opens an issue asking for them to be classified.</li>
+<li><strong>Is it actually working?</strong> A weekly job asks the scanner's API what it holds for each repository and labels the result: fine, stale, zero dependencies, never scanned, or absent. "In the ruleset" and "has been scanned" are different facts.</li>
+</ol>
+
+<h2>Ecosystem pitfalls</h2>
+<p>A generic checkout followed by <code>fossa analyze</code> works for simple repositories and under-reports for many others. What I hit:</p>
+<ul>
+<li><strong>Submodules.</strong> Manifests can live in submodules. Without them the scan resolves far fewer dependencies, still uploads, and replaces the fuller result. A thin scan is worse than no scan, so a submodule failure stops the pull request run.</li>
+<li><strong>Private dependencies.</strong> Go modules and Cargo git dependencies hosted in private repositories need a read credential at scan time, or resolution quietly comes up short.</li>
+<li><strong>Toolchains.</strong> Go workspaces, project-pinned Rust toolchains and Maven builds each need the right tool present before analysis.</li>
+<li><strong>Self-hosted runners.</strong> State left by an earlier job (a git URL rewrite, a half-installed toolchain) breaks later ones. Clean up unconditionally.</li>
+</ul>
+
+<h2>Secrets in an injected workflow</h2>
+<p>An injected workflow runs in the context of the repository it is scanning, and resolves <code>secrets.*</code> there, not in the central repository. So every credential the scan needs must be readable by every scanned repository, where other workflows can read it too. It follows that you should:</p>
+<ul>
+<li>Use organisation secrets scoped by repository visibility, and never widen a broad read token to public repositories.</li>
+<li>Keep credentials read-only and as narrow as the scan allows.</li>
+<li>Pin what you execute. I pin the CLI version and also the installer script's ref, because a script fetched from a moving branch runs with the job's credentials whatever version it installs.</li>
+<li>Fail early when a credential is missing, instead of letting the scan degrade.</li>
+</ul>
+<p>The structural fix is to stop executing in the tenant repository at all. I am trialling an inverted design: the scan runs in the central repository, clones the pull request head with a short-lived GitHub App token, and writes the result back as a check run and a comment. No credential leaves the central repository. The cost is latency, since the central job polls for pull requests, so for now it runs alongside the injected workflow.</p>
+
+<h2>How findings reach the owning team</h2>
+<p>The pull request comment is the main channel; almost nobody opens the checks tab for a green check. The scheduled scan and the coverage check post summaries to my team's chat, including failures of the jobs themselves. The scanner's dashboard holds the full detail.</p>
+
+<h2>Lessons learned</h2>
+<ul>
+<li><strong>A non-verdict is not a pass.</strong> <code>fossa test</code> exits non-zero when it finds issues and also when it never reaches a verdict. My workflow originally queried a revision that had never been uploaded (the pull request merge commit, not the head commit that was analyzed), found no issue lines in the error output, and reported the pull request as clean. Only an explicit zero exit now counts as clean, and the revision is always passed explicitly.</li>
+<li><strong>Configured is not working.</strong> A repository can sit in the ruleset with no scan data behind it; only the scanner's own records show that.</li>
+<li><strong>Silent shrinkage is the common failure.</strong> A dead token, a partial API response and a thin checkout all produce a smaller, green result. Jobs should fail loudly when their inputs look implausibly small.</li>
+<li><strong>The central workflow is production.</strong> It needs pinning, review and a sandbox repository to test changes on.</li>
+</ul>
+
+<h2>Checklist</h2>
+<ul>
+<li>One scan workflow in one protected repository, applied by an organisation ruleset.</li>
+<li>Scan pull requests and, on a schedule, every default branch.</li>
+<li>Policy in three buckets, agreed with legal counsel, aware of how each project is distributed.</li>
+<li>Decide explicitly what blocks; always fail when the scan could not run.</li>
+<li>Pass project, branch and revision explicitly; treat only a zero exit as clean.</li>
+<li>Track targeting in version control, detect new repositories, and verify coverage against the scanner's own data.</li>
+<li>Handle submodules, private dependencies and toolchains.</li>
+<li>Scope secrets by visibility, keep them read-only, pin the CLI and its installer.</li>
+<li>Put findings where developers already are, with a one-click route to a decision.</li>
+</ul>
+      </div>
+
+      <p class="post-footer">Written by Demetris Tsadiotis. The views here are my own and do not represent any employer.</p>
+
+    </article>
+
+    <a class="post-back" href="../index.html#blog">&larr; Back to all articles</a>
+
+  </div>
+
+</body>
+
+</html>
